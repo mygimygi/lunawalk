@@ -1,4 +1,4 @@
-<!doctype html><html><head><meta charset=utf8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><style>:root{color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}html{scroll-padding-top:env(safe-area-inset-top,0px)}body{margin:0;padding:0;font:14px -apple-system,BlinkMacSystemFont,sans-serif;background:#fff;color:#000}img{max-width:100%}[hidden]:not([hidden=until-found i]){display:none!important}</style></head><body>
+<!doctype html><html lang="ko"><head><meta charset=utf8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><style>:root{color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}html{scroll-padding-top:env(safe-area-inset-top,0px)}body{margin:0;padding:0;font:14px -apple-system,BlinkMacSystemFont,sans-serif;background:#fff;color:#000}img{max-width:100%}[hidden]:not([hidden=until-found i]){display:none!important}</style></head><body>
 <title>Lunar Walk</title>
 <meta name="claude:viewport-fit-sides" content="cover">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -126,6 +126,9 @@
     #gear { top: calc(env(safe-area-inset-top, 0px) + 8px) !important; }
     .tbtn .tl { font-size: 12px; }
   }
+  /* phones: frosted-glass blur over a live 3D view is re-computed every frame — use solid tints instead */
+  body.touch .card { -webkit-backdrop-filter: none; backdrop-filter: none; background: rgba(10, 14, 24, .88); }
+  body.touch .panel { -webkit-backdrop-filter: none; backdrop-filter: none; background: rgba(9, 12, 20, .95); }
   #loading { position: fixed; inset: 0; z-index: 9; display: grid; place-items: center; background: var(--void); font-family: var(--f-data); font-size: 11px; letter-spacing: .16em; color: var(--ink-dim); padding-inline: 24px; text-align: center; }
 
   /* Gear */
@@ -532,7 +535,7 @@ settings.v = 3;
 function saveSettings() { try { localStorage.setItem('lunarwalk.settings', JSON.stringify(settings)); } catch (e) {} }
 
 const PRESETS = {
-  low:    { pr: 0.85, prMax: 1,   shadow: 2048, shadowBox: 30, res: [32, 32, 16, 8, 8],    pebbles: true, pebRing: 0, rockRing: 2, stars: 9000,  msaa: 0, bloom: 1 },
+  low:    { pr: 0.85, prMax: 1,   shadow: IS_TOUCH ? 1024 : 2048, shadowBox: IS_TOUCH ? 22 : 30, res: [32, 32, 16, 8, 8], pebbles: true, pebRing: 0, rockRing: 2, stars: IS_TOUCH ? 5000 : 9000, msaa: 0, bloom: 1, lite: true },
   medium: { pr: 1,    prMax: 1.5, shadow: 4096, shadowBox: 40, res: [64, 64, 32, 16, 16],  pebbles: true, pebRing: 1, rockRing: 3, stars: 16000, msaa: 4, bloom: 2 },
   high:   { pr: 1,    prMax: 2,   shadow: 4096, shadowBox: 46, res: [128, 64, 64, 32, 16], pebbles: true, pebRing: 1, rockRing: 3, stars: 22000, msaa: 4, bloom: 2 },
 };
@@ -552,7 +555,7 @@ renderer.outputEncoding = THREE.sRGBEncoding;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 0.85;
 renderer.shadowMap.enabled = true;
-renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.shadowMap.type = PRESETS[qualityLevel].lite ? THREE.PCFShadowMap : THREE.PCFSoftShadowMap;
 renderer.autoClear = false;
 renderer.setClearColor(0x000000, 1);
 const maxAniso = Math.min(8, renderer.capabilities.getMaxAnisotropy());
@@ -562,6 +565,9 @@ const camera = new THREE.PerspectiveCamera(settings.fov, 1, 0.1, 14000);
 const skyScene = new THREE.Scene();
 const skyCam = new THREE.PerspectiveCamera(settings.fov, 1, 1, 12000);
 
+let renderScale = 1;   // dynamic resolution: lowered automatically when a phone can't hold its frame rate
+let resizeQueued = false;
+function queueResize() { if (resizeQueued) return; resizeQueued = true; requestAnimationFrame(() => { resizeQueued = false; resize(); }); }
 // the visible viewport (excludes mobile browser toolbars); everything is laid out against it
 function appViewport() {
   const vv = window.visualViewport;
@@ -577,7 +583,7 @@ function resize() {
   const w = vp.w, h = vp.h;
   canvas.style.top = vp.top + 'px'; canvas.style.left = vp.left + 'px';
   const dpr = window.devicePixelRatio || 1;
-  renderer.setPixelRatio(Math.min(dpr * Q.pr, Q.prMax));
+  renderer.setPixelRatio(Math.min(dpr * Q.pr, Q.prMax) * renderScale);
   renderer.setSize(w, h, false);
   canvas.style.width = w + 'px'; canvas.style.height = h + 'px';
   const aspect = w / h;
@@ -702,7 +708,21 @@ const GLSL_NOISE_SAMPLE = `
   float tnz(vec2 p, float f, int c){ vec4 t = texture2D(uNoise, p * f / 256.0); return c==0?t.r:(c==1?t.g:(c==2?t.b:t.a)); }
 `;
 // opts: {ring:[inner,outer], lower, sink:[start,end,depth], bump, albedo}
+const patchedMats = [];
+function refreshMaterials() {
+  const seen = new Set();
+  for (const sc of [scene, skyScene]) sc.traverse((o) => { const m = o.material; if (m && !seen.has(m)) { seen.add(m); m.needsUpdate = true; } });
+}
+function applyLiteDefines() {
+  for (const m of patchedMats) {
+    m.defines = m.defines || {};
+    if (Q.lite) m.defines.LITE = ''; else delete m.defines.LITE;
+    m.needsUpdate = true;
+  }
+}
 function patchMaterial(mat, opts) {
+  patchedMats.push(mat);
+  mat.defines = Object.assign(mat.defines || {}, PRESETS[qualityLevel].lite ? { LITE: '' } : {});
   const own = {
     uRange: { value: new THREE.Vector2(opts.ring ? opts.ring[0] : -1, opts.ring ? opts.ring[1] : 1e9) },
     uLower: { value: opts.lower || 0 },
@@ -754,12 +774,21 @@ function patchMaterial(mat, opts) {
         vec2 wp = vWorld.xz + uOff;`)
       .replace('#include <color_fragment>', `#include <color_fragment>
         if (uAlb > 0.0) {
+          #ifdef LITE
+          float a1 = tnz(wp, 0.0625, 0), a3 = tnz(wp, 4.0, 2), a4 = tnz(wp, 24.0, 3);
+          float m = (0.84 + 0.32 * a1) * (0.9 + 0.2 * a3) * (0.86 + 0.28 * a4) * 0.98;
+          #else
           float a1 = tnz(wp, 0.0625, 0), a2 = tnz(wp, 0.5, 1), a3 = tnz(wp, 4.0, 2), a4 = tnz(wp, 24.0, 3), a5 = tnz(wp, 96.0, 0);
           float m = (0.84 + 0.32 * a1) * (0.88 + 0.24 * a2) * (0.9 + 0.2 * a3) * (0.86 + 0.28 * a4) * (0.9 + 0.2 * a5);
+          #endif
           diffuseColor.rgb *= mix(1.0, m, uAlb);
         }
         if (uNMap > 0.0) {
+          #ifdef LITE
+          float cav = texture2D(uNormalMap, wp / 2.0).b;
+          #else
           float cav = texture2D(uNormalMap, wp / 2.0).b * 0.6 + texture2D(uNormalMap, wp / 8.0 + 0.37).b * 0.4;
+          #endif
           diffuseColor.rgb *= mix(1.0, 0.72 + 0.5 * cav, uNMap);
         }`)
       .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
@@ -767,9 +796,14 @@ function patchMaterial(mat, opts) {
           // world-aligned regolith normal map at three scales (2 m, 8 m, 32 m tiles)
           vec3 wn = normalize((vec4(normal, 0.0) * viewMatrix).xyz);
           float fineN = 1.0 - smoothstep(20.0, 150.0, vDist);
+          #ifdef LITE
+          vec2 sl = (texture2D(uNormalMap, wp / 2.0).rg - 0.5) * 2.2 * fineN
+                  + (texture2D(uNormalMap, wp / 8.0 + 0.37).rg - 0.5) * 1.9;
+          #else
           vec2 sl = (texture2D(uNormalMap, wp / 2.0).rg - 0.5) * 2.2 * fineN
                   + (texture2D(uNormalMap, wp / 8.0 + 0.37).rg - 0.5) * 1.5
                   + (texture2D(uNormalMap, wp / 32.0 + 0.71).rg - 0.5) * 0.9;
+          #endif
           sl *= uNMap;
           vec3 tX = normalize(vec3(1.0, 0.0, 0.0) - wn * wn.x);
           vec3 tZ = normalize(cross(tX, wn));
@@ -778,7 +812,11 @@ function patchMaterial(mat, opts) {
         }
         if (uBump > 0.0) {
           float fine = 1.0 - smoothstep(25.0, 140.0, vDist);
+          #ifdef LITE
+          float bh = (tnz(wp, 4.0, 2) * 0.35 + tnz(wp, 24.0, 3) * 0.09 * (0.3 + 0.7 * fine)) * uBump;
+          #else
           float bh = (tnz(wp, 4.0, 2) * 0.35 + tnz(wp, 24.0, 3) * 0.09 * (0.3 + 0.7 * fine) + tnz(wp, 96.0, 0) * 0.025 * fine + tnz(wp, 256.0, 1) * 0.008 * fine) * uBump;
+          #endif
           vec3 sp = -vViewPosition;
           vec3 dpdx = dFdx(sp), dpdy = dFdy(sp);
           float dhx = dFdx(bh), dhy = dFdy(bh);
@@ -788,7 +826,7 @@ function patchMaterial(mat, opts) {
           normal = normalize(abs(det) * normal - grad);
         }`);
   };
-  mat.customProgramCacheKey = () => 'lunar-' + (opts.key || 'x');
+  mat.customProgramCacheKey = () => 'lunar-' + (opts.key || 'x') + (Q.lite ? '-lite' : '');
   return mat;
 }
 
@@ -799,6 +837,8 @@ sun.shadow.bias = -0.00025;
 sun.shadow.normalBias = 0.06;   // grazing light: push sampling off the surface to avoid acne
 scene.add(sun); scene.add(sun.target);
 function configureShadow() {
+  const type = Q.lite ? THREE.PCFShadowMap : THREE.PCFSoftShadowMap;
+  if (renderer.shadowMap.type !== type) { renderer.shadowMap.type = type; refreshMaterials(); }
   sun.shadow.mapSize.set(Q.shadow, Q.shadow);
   const b = Q.shadowBox;
   Object.assign(sun.shadow.camera, { left: -b, right: b, top: b, bottom: -b, near: 1, far: 260 });
@@ -972,7 +1012,7 @@ function makeChunkJob(ch, N, detail) {
     yield* sampleGrid(ch.cx * CHUNK, ch.cz * CHUNK, N, step, detail, out);
     const attr = gridToAttributes(out.H, out.A, N, step, 1.2 * (64 / N));
     const geo = makeGeometry(attr, chunkIndex(N).index);
-    if (!ch.rockData) ch.rockData = genRocks(ch.cx, ch.cz);
+    if (!ch.rockData && ch.ring <= Math.max(Q.rockRing, Q.pebRing)) ch.rockData = genRocks(ch.cx, ch.cz);
     yield;
     if (ch.disposed) { geo.dispose(); return; }
     if (ch.mesh) { ch.mesh.geometry.dispose(); }
@@ -1099,37 +1139,50 @@ function makeRockGeometry(seed, detail) {
   return g;
 }
 const rockMat = patchMaterial(new THREE.MeshStandardMaterial({ color: 0x8c8478, roughness: 0.85, metalness: 0 }), { bump: 0.5, albedo: 0.8, lunar: 0.6, key: 'rock' });
-const ROCK_CAP = 4200, PEB_CAP = 3400;
-const rockMeshes = [];
+const ROCK_CAP = 1800, ROCK_FAR_CAP = 3000, PEB_CAP = 3400;
+const rockMeshes = [], rockFarMeshes = [];
 for (let k = 0; k < 4; k++) {
   const m = new THREE.InstancedMesh(makeRockGeometry(11 + k * 7, 1), rockMat, ROCK_CAP);
   m.castShadow = true; m.receiveShadow = true; m.frustumCulled = false; m.count = 0;
   m.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
   scene.add(m); rockMeshes.push(m);
+  const f = new THREE.InstancedMesh(makeRockGeometry(11 + k * 7, 0), rockMat, ROCK_FAR_CAP);   // 20-triangle LOD
+  f.castShadow = false; f.receiveShadow = true; f.frustumCulled = false; f.count = 0;
+  f.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  scene.add(f); rockFarMeshes.push(f);
 }
 const pebbleMesh = new THREE.InstancedMesh(makeRockGeometry(99, 0), rockMat, PEB_CAP);
 pebbleMesh.receiveShadow = true; pebbleMesh.castShadow = true; pebbleMesh.frustumCulled = false; pebbleMesh.count = 0;
 scene.add(pebbleMesh);
 const _m4 = new THREE.Matrix4(), _q = new THREE.Quaternion(), _e = new THREE.Euler(), _v3 = new THREE.Vector3(), _s3 = new THREE.Vector3(), _col = new THREE.Color();
 let bigRocks = [];
-function rebuildRocks() {
+let rockBuildT = -1e9, rocksUrgent = true;
+function rebuildRocks(all) {
   rocksDirty = false;
-  const counts = [0, 0, 0, 0];
+  // rock data is generated lazily, a few chunks per pass, only where rocks are drawn
+  let budget = all ? 1e9 : 3, pending = false;
+  for (const ch of chunks.values()) {
+    if (ch.rockData || !ch.mesh || ch.ring > Math.max(Q.rockRing, Q.pebRing)) continue;
+    if (budget-- > 0) ch.rockData = genRocks(ch.cx, ch.cz); else pending = true;
+  }
+  const counts = [0, 0, 0, 0], far = [0, 0, 0, 0];
   let pc = 0;
   bigRocks = [];
   for (const ch of chunks.values()) {
     if (!ch.rockData || !ch.mesh) continue;
     if (ch.ring <= Q.rockRing) {
+      const near = ch.ring <= 1;
       for (const r of ch.rockData.rocks) {
-        const m = rockMeshes[r.v];
-        if (counts[r.v] >= ROCK_CAP) continue;
+        if (!near && r.sx < 0.13) continue;               // pebble-sized rocks vanish with distance anyway
+        const m = near ? rockMeshes[r.v] : rockFarMeshes[r.v], cnt = near ? counts : far;
+        if (cnt[r.v] >= (near ? ROCK_CAP : ROCK_FAR_CAP)) continue;
         _e.set(r.rx, r.ry, r.rz); _q.setFromEuler(_e);
         _v3.set(r.x - origin.x, r.y, r.z - origin.z); _s3.set(r.sx, r.sy, r.sz);
         _m4.compose(_v3, _q, _s3);
-        m.setMatrixAt(counts[r.v], _m4);
-        _col.setScalar(r.c); m.setColorAt(counts[r.v], _col);
-        counts[r.v]++;
-        if (r.sy > 0.32 && ch.ring <= 1) bigRocks.push(r);
+        m.setMatrixAt(cnt[r.v], _m4);
+        _col.setScalar(r.c); m.setColorAt(cnt[r.v], _col);
+        cnt[r.v]++;
+        if (r.sy > 0.32 && near) bigRocks.push(r);
       }
     }
     if (Q.pebbles && ch.ring <= Q.pebRing) {
@@ -1145,6 +1198,9 @@ function rebuildRocks() {
     }
   }
   rockMeshes.forEach((m, k) => { m.count = counts[k]; m.instanceMatrix.needsUpdate = true; if (m.instanceColor) m.instanceColor.needsUpdate = true; });
+  rockFarMeshes.forEach((m, k) => { m.count = far[k]; m.instanceMatrix.needsUpdate = true; if (m.instanceColor) m.instanceColor.needsUpdate = true; });
+  pebbleMesh.castShadow = !Q.lite;
+  if (pending) rocksDirty = true;
   pebbleMesh.count = pc; pebbleMesh.instanceMatrix.needsUpdate = true; if (pebbleMesh.instanceColor) pebbleMesh.instanceColor.needsUpdate = true;
 }
 
@@ -1872,7 +1928,59 @@ function buildAstronaut() {
   root.traverse((o) => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } });
   return { root, body, pelvis, spine, head, pack, legs, arms };
 }
+// Collapse the many small static parts of a rig into one mesh per material inside each moving group.
+// Animated joints (hips, knees, wheels…) stay as groups, so animation is unchanged, but the draw-call
+// count (×2 with the shadow pass) drops from hundreds to a few dozen.
+function mergeStatic(root) {
+  const parents = [];
+  root.traverse((o) => { if (!o.isMesh || o.children.length) parents.push(o); });
+  const nm = new THREE.Matrix3(), v = new THREE.Vector3();
+  let removed = 0;
+  for (const parent of parents) {
+    const byMat = new Map();
+    for (const c of parent.children) {
+      if (!c.isMesh || c.isInstancedMesh || c.children.length) continue;
+      const g = c.geometry;
+      if (!g || !g.attributes || !g.attributes.position || !g.attributes.normal || !g.index) continue;
+      if (!byMat.has(c.material)) byMat.set(c.material, []);
+      byMat.get(c.material).push(c);
+    }
+    for (const [mat, list] of byMat) {
+      if (list.length < 2) continue;
+      let nv = 0, ni = 0;
+      for (const m of list) { nv += m.geometry.attributes.position.count; ni += m.geometry.index.count; }
+      const pos = new Float32Array(nv * 3), nor = new Float32Array(nv * 3);
+      const idx = nv > 65535 ? new Uint32Array(ni) : new Uint16Array(ni);
+      let vo = 0, io = 0;
+      for (const m of list) {
+        m.updateMatrix();
+        nm.getNormalMatrix(m.matrix);
+        const P = m.geometry.attributes.position, N = m.geometry.attributes.normal, I = m.geometry.index;
+        for (let i = 0; i < P.count; i++) {
+          v.fromBufferAttribute(P, i).applyMatrix4(m.matrix);
+          pos[(vo + i) * 3] = v.x; pos[(vo + i) * 3 + 1] = v.y; pos[(vo + i) * 3 + 2] = v.z;
+          v.fromBufferAttribute(N, i).applyMatrix3(nm).normalize();
+          nor[(vo + i) * 3] = v.x; nor[(vo + i) * 3 + 1] = v.y; nor[(vo + i) * 3 + 2] = v.z;
+        }
+        for (let i = 0; i < I.count; i++) idx[io + i] = I.getX(i) + vo;
+        vo += P.count; io += I.count;
+      }
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+      g.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
+      g.setIndex(new THREE.BufferAttribute(idx, 1));
+      g.computeBoundingSphere();
+      const mesh = new THREE.Mesh(g, mat);
+      mesh.castShadow = list.some((c) => c.castShadow); mesh.receiveShadow = list.some((c) => c.receiveShadow);
+      for (const m of list) parent.remove(m);
+      parent.add(mesh);
+      removed += list.length - 1;
+    }
+  }
+  return removed;
+}
 const astro = buildAstronaut();
+mergeStatic(astro.root);
 scene.add(astro.root);
 
 // ---------- dust ----------
@@ -2028,7 +2136,7 @@ const Music = {
   bus: null, timer: null, id: null, nextChord: 0, step: 0, nextTick: 0, ir: null, fx: null,
   chain(ctx) {
     if (this.fx) return this.fx;
-    const len = Math.floor(ctx.sampleRate * 5.5), ir = ctx.createBuffer(2, len, ctx.sampleRate);
+    const len = Math.floor(ctx.sampleRate * (IS_TOUCH ? 3.2 : 5.5)), ir = ctx.createBuffer(2, len, ctx.sampleRate);
     for (let c = 0; c < 2; c++) { const d = ir.getChannelData(c); for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 3.2); }
     const rev = ctx.createConvolver(); rev.buffer = ir;
     const wet = ctx.createGain(); wet.gain.value = 0.75;
@@ -2111,7 +2219,7 @@ const Music = {
     for (const m of notes) {
       const f = mtof(m);
       if (P.organ) {                                  // additive pipe-organ stack
-        [[1, 1], [2, 0.6], [3, 0.32], [4, 0.24], [6, 0.12], [8, 0.08]].forEach(([h, a]) => {
+        [[1, 1], [2, 0.6], [3, 0.32], [4, 0.24], [6, 0.12], [8, 0.08]].slice(0, IS_TOUCH ? 4 : 6).forEach(([h, a]) => {
           const o = ctx.createOscillator(); o.type = 'sine'; o.frequency.value = f * h;
           const g = ctx.createGain(); g.gain.value = P.padGain * a; o.connect(g).connect(lp); o.start(t); o.stop(end);
         });
@@ -2460,6 +2568,7 @@ function buildRover() {
   return { root, body, wheels };
 }
 const roverModel = buildRover();
+mergeStatic(roverModel.root);
 scene.add(roverModel.root);
 const rover = {
   pos: new THREE.Vector3(ROVER_SPAWN.x, T.heightAt(ROVER_SPAWN.x, ROVER_SPAWN.z), ROVER_SPAWN.z),
@@ -2746,7 +2855,7 @@ function shiftOrigin() {
   for (const ch of chunks.values()) if (ch.mesh) { ch.mesh.position.set(ch.cx * CHUNK - origin.x, 0, ch.cz * CHUNK - origin.z); ch.mesh.updateMatrix(); }
   for (const c of clips) c.place();
   updateOffsetUniform();
-  rocksDirty = true;
+  rocksDirty = true; rocksUrgent = true;
   rover.pos.x -= sx; rover.pos.z -= sz; roverModel.root.position.copy(rover.pos);
   rewriteFootprints(); rewriteTracks();
 }
@@ -2754,22 +2863,31 @@ function shiftOrigin() {
 // ---------- quality ----------
 function applyQuality(level, rebuild) {
   qualityLevel = level; Q = PRESETS[level];
+  applyLiteDefines();
   resize(); configureShadow();
   if (rebuild) {
     skyScene.remove(stars); stars.geometry.dispose(); stars = buildStars(Q.stars); skyScene.add(stars); resize();
     updateChunkSet(player.pos.x + origin.x, player.pos.z + origin.z, true);
   }
-  rocksDirty = true;
+  rocksDirty = true; rocksUrgent = true;
   updateMenuState();
 }
 const perf = { frames: 0, acc: 0, fps: 60, window: [], lastAdjust: 0, ms: 16.7 };
 function autoQuality(dt, now) {
   perf.frames++; perf.acc += dt;
   if (perf.acc >= 1) { perf.fps = perf.frames / perf.acc; perf.ms = 1000 * perf.acc / perf.frames; perf.frames = 0; perf.acc = 0; perf.window.push(perf.fps); if (perf.window.length > 5) perf.window.shift(); }
+  if (gameState !== 'PLAYING') { perf.window = []; return; }      // the title screen is frame-capped on purpose
   if (settings.quality !== 'auto' || now - perf.lastAdjust < 6000 || perf.window.length < 4 || menuOpen || document.hidden) return;
   const avg = perf.window.reduce((a, b) => a + b, 0) / perf.window.length;
   const order = ['low', 'medium', 'high'];
   const i = order.indexOf(qualityLevel);
+  if (i === 0) {
+    // already on the lightest preset: trade resolution for frame rate (phones)
+    if (avg < 28 && renderScale > 0.6) { renderScale = Math.max(0.6, +(renderScale - 0.15).toFixed(2)); resize(); perf.lastAdjust = now; perf.window = []; return; }
+    if (avg < 22 && renderScale <= 0.6 && Post.on) { Post.setEnabled(false); perf.lastAdjust = now; perf.window = []; return; }
+    if (avg > 55 && renderScale < 1 && now - perf.lastAdjust > 15000) { renderScale = Math.min(1, +(renderScale + 0.1).toFixed(2)); resize(); perf.lastAdjust = now; perf.window = []; return; }
+    if (avg > 57 && renderScale >= 1 && !Post.on && settings.post && Post.supported && now - perf.lastAdjust > 15000) { Post.setEnabled(true); perf.lastAdjust = now; perf.window = []; return; }
+  }
   if (avg < 45 && i > 0) { applyQuality(order[i - 1], true); toast('그래픽 품질 자동 조정: ' + QLABEL[order[i - 1]]); perf.lastAdjust = now; perf.window = []; }
   else if (avg > 58.5 && i < 2 && !IS_TOUCH && now > 25000 && !perf.upTried) { perf.upTried = true; applyQuality(order[i + 1], true); toast('그래픽 품질 자동 조정: ' + QLABEL[order[i + 1]]); perf.lastAdjust = now; perf.window = []; }
 }
@@ -2928,7 +3046,7 @@ window.addEventListener('pointerup', fullscreenRetry, true);
 window.addEventListener('touchend', fullscreenRetry, true);
 document.addEventListener('fullscreenchange', () => setTimeout(resize, 60));
 document.addEventListener('webkitfullscreenchange', () => setTimeout(resize, 60));
-if (window.visualViewport) { window.visualViewport.addEventListener('resize', () => resize()); window.visualViewport.addEventListener('scroll', () => appViewport()); }
+if (window.visualViewport) { window.visualViewport.addEventListener('resize', queueResize); window.visualViewport.addEventListener('scroll', () => appViewport()); }
 window.addEventListener('orientationchange', () => setTimeout(resize, 250));
 function begin() { Snd.init(); }
 const MOVE_KEYS = { KeyW: 1, ArrowUp: 1, KeyS: 1, ArrowDown: 1, KeyA: 1, ArrowLeft: 1, KeyD: 1, ArrowRight: 1 };
@@ -3229,8 +3347,16 @@ function exitExpedition() {
 $('#exit-btn').addEventListener('click', exitExpedition);
 $('#menu-exit').addEventListener('click', exitExpedition);
 
+// ---------- robustness on phones ----------
+canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); const l = $('#loading'); l.textContent = '그래픽을 다시 불러오는 중…'; l.hidden = false; }, false);
+canvas.addEventListener('webglcontextrestored', () => { try { location.reload(); } catch (e) {} }, false);
+document.addEventListener('visibilitychange', () => {
+  if (!Snd.ctx) return;
+  try { if (document.hidden) Snd.ctx.suspend(); else if (gameState === 'PLAYING') Snd.ctx.resume(); } catch (e) {}
+});
+
 // ---------- boot ----------
-window.addEventListener('resize', resize);
+window.addEventListener('resize', queueResize);
 updateOffsetUniform();
 updateEnvironment();
 const envMap = buildEnv(env.sunDir);
@@ -3244,7 +3370,7 @@ function bootWorld() {
   for (const ch of jobs) { while (ch.job) { const r = ch.job.next(); if (r.done) ch.job = null; } }
   jobs = [];
   for (const c of clips) { c.start(0, 0); c.finishSync(); }
-  rebuildRocks();
+  rebuildRocks(true);
   renderBodyPreviews(cardCanvases);
   setActiveBody('earth');
   $('#loading').hidden = true;
@@ -3256,6 +3382,8 @@ function bootWorld() {
 let last = performance.now(), simT = 0;
 function frame(now) {
   requestAnimationFrame(frame);
+  const minMs = gameState === 'TITLE' ? 33 : (IS_TOUCH ? 16.6 : 0);
+  if (minMs && now - last < minMs - 6) return;
   let dt = Math.min(0.05, (now - last) / 1000); last = now;
   simT += dt;
   const playing = gameState === 'PLAYING';
@@ -3270,7 +3398,7 @@ function frame(now) {
   updateChunkSet(player.pos.x + origin.x, player.pos.z + origin.z, false);
   for (const c of clips) if (!c.job && c.need(player.pos.x + origin.x, player.pos.z + origin.z)) c.start(player.pos.x + origin.x, player.pos.z + origin.z);
   runJobs(menuOpen ? 2 : 5);
-  if (rocksDirty) rebuildRocks();
+  if (rocksDirty && (rocksUrgent || now - rockBuildT > 200)) { rebuildRocks(); rockBuildT = now; rocksUrgent = false; }
   if (!menuOpen) { if (rover.driving) seatPose(dt); else animateAstronaut(dt, simT); updateDust(dt); }
   updateCamera(dt);
   updateEnvironment();
@@ -3290,9 +3418,10 @@ function frame(now) {
 
 // debug / test hooks
 window.__lunar = {
-  stats: () => ({ fps: +perf.fps.toFixed(1), quality: qualityLevel, chunks: chunks.size, jobs: jobs.length, geometries: renderer.info.memory.geometries, textures: renderer.info.memory.textures, calls: renderer.info.render.calls, triangles: renderer.info.render.triangles, origin: { ...origin }, local: player.pos.toArray().map((v) => +v.toFixed(2)), dist: +player.dist.toFixed(1), heap: performance.memory ? Math.round(performance.memory.usedJSHeapSize / 1048576) : null }),
+  stats: () => ({ fps: +perf.fps.toFixed(1), quality: qualityLevel, scale: renderScale, chunks: chunks.size, jobs: jobs.length, geometries: renderer.info.memory.geometries, textures: renderer.info.memory.textures, calls: renderer.info.render.calls, triangles: renderer.info.render.triangles, origin: { ...origin }, local: player.pos.toArray().map((v) => +v.toFixed(2)), dist: +player.dist.toFixed(1), heap: performance.memory ? Math.round(performance.memory.usedJSHeapSize / 1048576) : null }),
   teleport: (x, z) => { origin.x = Math.round(x / CHUNK) * CHUNK; origin.z = Math.round(z / CHUNK) * CHUNK; player.pos.set(0, T.heightAt(origin.x, origin.z), 0); cam.pivot.set(0, player.pos.y + 1.95, 0); updateOffsetUniform(); for (const c of clips) { c.center = null; } updateChunkSet(origin.x, origin.z, true); rewriteFootprints(); },
   rover: () => ({ driving: rover.driving, v: +rover.v.toFixed(2), pos: rover.pos.toArray().map((v) => +v.toFixed(1)), air: +rover.air.toFixed(2), ground: rover.onGround }),
+  _rigs: () => [astro.root, roverModel.root],
   summon: () => summonRover(),
   board: () => { if (!rover.driving) { player.pos.copy(rover.pos); player.pos.x += 1.5; player.onGround = true; } toggleRover(); },
   state: () => ({ state: gameState, body: activeBody ? activeBody.def.id : null, visible: Object.keys(bodies).filter((k) => bodies[k].group.visible) }),
