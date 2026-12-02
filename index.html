@@ -230,7 +230,7 @@
     <div class="group">
       <div class="label"><span>그래픽 품질</span></div>
       <div class="seg">
-        <button type="button" data-q="auto">자동</button><button type="button" data-q="low">낮음</button><button type="button" data-q="medium">보통</button><button type="button" data-q="high">높음</button>
+        <button type="button" data-q="auto">자동</button><button type="button" data-q="min">최저</button><button type="button" data-q="low">낮음</button><button type="button" data-q="medium">보통</button><button type="button" data-q="high">높음</button>
       </div>
     </div>
     <div class="group">
@@ -534,12 +534,19 @@ try { const sv = JSON.parse(localStorage.getItem('lunarwalk.settings') || '{}');
 settings.v = 3;
 function saveSettings() { try { localStorage.setItem('lunarwalk.settings', JSON.stringify(settings)); } catch (e) {} }
 
+// weak-device detection: tablets push 3× a phone's pixels; few cores / little RAM mean a weak GPU too
+const SCREEN_MIN = Math.min(screen.width || 0, screen.height || 0);
+const IS_TABLET = IS_TOUCH && SCREEN_MIN >= 600;
+const WEAK_HW = (navigator.hardwareConcurrency > 0 && navigator.hardwareConcurrency <= 4) || (navigator.deviceMemory > 0 && navigator.deviceMemory <= 3);
+const AUTO_START = IS_TOUCH ? ((IS_TABLET || WEAK_HW) ? 'min' : 'low') : 'medium';
 const PRESETS = {
-  low:    { pr: 0.85, prMax: 1,   shadow: IS_TOUCH ? 1024 : 2048, shadowBox: IS_TOUCH ? 22 : 30, res: [32, 32, 16, 8, 8], pebbles: true, pebRing: 0, rockRing: 2, stars: IS_TOUCH ? 5000 : 9000, msaa: 0, bloom: 1, lite: true },
+  // px = pixel budget per frame: caps the drawn resolution on big screens (tablets) regardless of their size
+  min:    { pr: 0.75, prMax: 1, px: 0.42e6, shadow: 1024, shadowBox: 18, res: [32, 16, 8, 8, 8], pebbles: false, pebRing: -1, rockRing: -1, stars: 3000, msaa: 0, bloom: 1, lite: true, post: false, detailRing: 1, chunkShadow: false },
+  low:    { pr: 0.85, prMax: 1,   shadow: IS_TOUCH ? 1024 : 2048, shadowBox: IS_TOUCH ? 22 : 30, res: [32, 32, 16, 8, 8], pebbles: true, pebRing: 0, rockRing: 2, stars: IS_TOUCH ? 5000 : 9000, msaa: 0, bloom: 1, lite: true, px: IS_TOUCH ? 0.85e6 : 0 },
   medium: { pr: 1,    prMax: 1.5, shadow: 4096, shadowBox: 40, res: [64, 64, 32, 16, 16],  pebbles: true, pebRing: 1, rockRing: 3, stars: 16000, msaa: 4, bloom: 2 },
   high:   { pr: 1,    prMax: 2,   shadow: 4096, shadowBox: 46, res: [128, 64, 64, 32, 16], pebbles: true, pebRing: 1, rockRing: 3, stars: 22000, msaa: 4, bloom: 2 },
 };
-let qualityLevel = settings.quality === 'auto' ? (IS_TOUCH ? 'low' : 'medium') : settings.quality;
+let qualityLevel = settings.quality === 'auto' ? AUTO_START : (PRESETS[settings.quality] ? settings.quality : AUTO_START);
 let Q = PRESETS[qualityLevel];
 
 // ---------- renderer ----------
@@ -583,7 +590,9 @@ function resize() {
   const w = vp.w, h = vp.h;
   canvas.style.top = vp.top + 'px'; canvas.style.left = vp.left + 'px';
   const dpr = window.devicePixelRatio || 1;
-  renderer.setPixelRatio(Math.min(dpr * Q.pr, Q.prMax) * renderScale);
+  let pr = Math.min(dpr * Q.pr, Q.prMax);
+  if (Q.px) pr = Math.min(pr, Math.sqrt(Q.px / Math.max(1, w * h)));
+  renderer.setPixelRatio(Math.max(0.3, pr * renderScale));
   renderer.setSize(w, h, false);
   canvas.style.width = w + 'px'; canvas.style.height = h + 'px';
   const aspect = w / h;
@@ -596,6 +605,7 @@ function resize() {
   if (dustMat) dustMat.uniforms.uScale.value = h * renderer.getPixelRatio() / (2 * Math.tan(camera.fov * DEG / 2));
   if (starMat) starMat.uniforms.uPR.value = renderer.getPixelRatio();
   if (typeof Post !== 'undefined') Post.resize();
+  gargHalfResize();
 }
 
 // ---------- noise texture (tileable, mipmapped) ----------
@@ -1015,7 +1025,7 @@ let jobs = [];
 let rocksDirty = true;
 let lastPC = { x: NaN, z: NaN };
 function ringRes(ring) { return Q.res[Math.min(ring, Q.res.length - 1)]; }
-function ringDetail(ring) { return ring <= 2 ? 2 : 1; }
+function ringDetail(ring) { return ring <= (Q.detailRing !== undefined ? Q.detailRing : 2) ? 2 : 1; }
 
 function makeChunkJob(ch, N, detail) {
   return (function* () {
@@ -1035,7 +1045,7 @@ function makeChunkJob(ch, N, detail) {
       scene.add(ch.mesh);
     }
     ch.mesh.geometry = geo;
-    ch.mesh.castShadow = N >= 32;
+    ch.mesh.castShadow = N >= 32 && Q.chunkShadow !== false;
     ch.mesh.position.set(ch.cx * CHUNK - origin.x, 0, ch.cz * CHUNK - origin.z);
     ch.mesh.updateMatrix();
     ch.res = N; ch.detail = detail; ch.job = null;
@@ -1615,7 +1625,7 @@ const sirMat = new THREE.ShaderMaterial({
       #include <encodings_fragment>
     }`,
 });
-const GARG_STEPS = { low: 90, medium: 140, high: 200 };
+const GARG_STEPS = { min: 64, low: 90, medium: 140, high: 200 };
 const gargMat = new THREE.ShaderMaterial({
   side: THREE.BackSide, transparent: true, depthWrite: false, depthTest: false,
   blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,
@@ -1680,6 +1690,39 @@ const gargMat = new THREE.ShaderMaterial({
     }`,
 });
 
+// Gargantua's ray march is the heaviest shader in the game. On the lighter tiers it is drawn into a
+// half-resolution buffer and blended over the sky: its glowing plasma is soft, so the loss is invisible.
+var gargRT = null, gargHalfOn = false;
+const gargQuadCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+const gargQuadScene = new THREE.Scene();
+const gargQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.ShaderMaterial({
+  uniforms: { tG: { value: null } }, transparent: true, depthTest: false, depthWrite: false, toneMapped: false,
+  blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,
+  vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
+  fragmentShader: 'uniform sampler2D tG; varying vec2 vUv; void main(){ gl_FragColor = texture2D(tG, vUv); }',
+}));
+gargQuad.frustumCulled = false; gargQuadScene.add(gargQuad);
+function gargHalfResize() {
+  if (!gargRT) return;
+  const v = new THREE.Vector2(); renderer.getDrawingBufferSize(v);
+  gargRT.setSize(Math.max(2, Math.ceil(v.x / 2)), Math.max(2, Math.ceil(v.y / 2)));
+}
+function renderGargantuaHalf() {
+  if (!gargRT) {
+    gargRT = new THREE.WebGLRenderTarget(2, 2, { depthBuffer: false, stencilBuffer: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter });
+    gargRT.texture.encoding = THREE.sRGBEncoding;
+    gargHalfResize();
+  }
+  const prev = renderer.getRenderTarget();
+  skyCam.layers.set(1);
+  renderer.setRenderTarget(gargRT); renderer.setClearColor(0x000000, 0); renderer.clear();
+  renderer.render(skyScene, skyCam);
+  renderer.setClearColor(0x000000, 1);
+  skyCam.layers.set(0);
+  renderer.setRenderTarget(prev);
+  gargQuad.material.uniforms.tG.value = gargRT.texture;
+  renderer.render(gargQuadScene, gargQuadCam);
+}
 const bodyLight = new THREE.DirectionalLight(0xffffff, 0);
 scene.add(bodyLight); scene.add(bodyLight.target);
 
@@ -1693,6 +1736,7 @@ function makeBody(def) {
   if (def.id === 'gargantua') {
     B.group = new THREE.Mesh(new THREE.SphereGeometry(500, 48, 24), gargMat);
     B.group.renderOrder = 6; B.group.frustumCulled = false;
+    B.group.layers.set(1);            // own layer so it can be ray-marched at half resolution on weak GPUs
     B.isDome = true; B.extent = 1;
     skyScene.add(B.group);
     return B;
@@ -1810,6 +1854,7 @@ function updateBody(dt, t) {
 function renderBodyPreviews(canvases) {
   const S = 320;
   const pc = new THREE.PerspectiveCamera(30, 1, 0.01, 4000);
+  pc.layers.enable(1);
   const ps = new THREE.Scene();
   const prevSize = new THREE.Vector2(); renderer.getSize(prevSize);
   const prevPR = renderer.getPixelRatio();
@@ -2876,6 +2921,8 @@ function shiftOrigin() {
 function applyQuality(level, rebuild) {
   qualityLevel = level; Q = PRESETS[level];
   applyLiteDefines();
+  if (typeof Post !== 'undefined') Post.setEnabled(settings.post && Q.post !== false);
+  for (const ch of chunks.values()) if (ch.mesh) ch.mesh.castShadow = ch.res >= 32 && Q.chunkShadow !== false;
   resize(); configureShadow();
   if (rebuild) {
     skyScene.remove(stars); stars.geometry.dispose(); stars = buildStars(Q.stars); skyScene.add(stars); resize();
@@ -2891,19 +2938,18 @@ function autoQuality(dt, now) {
   if (gameState !== 'PLAYING') { perf.window = []; return; }      // the title screen is frame-capped on purpose
   if (settings.quality !== 'auto' || now - perf.lastAdjust < 6000 || perf.window.length < 4 || menuOpen || document.hidden) return;
   const avg = perf.window.reduce((a, b) => a + b, 0) / perf.window.length;
-  const order = ['low', 'medium', 'high'];
+  const order = ['min', 'low', 'medium', 'high'];
   const i = order.indexOf(qualityLevel);
   if (i === 0) {
-    // already on the lightest preset: trade resolution for frame rate (phones)
-    if (avg < 28 && renderScale > 0.6) { renderScale = Math.max(0.6, +(renderScale - 0.15).toFixed(2)); resize(); perf.lastAdjust = now; perf.window = []; return; }
-    if (avg < 22 && renderScale <= 0.6 && Post.on) { Post.setEnabled(false); perf.lastAdjust = now; perf.window = []; return; }
-    if (avg > 55 && renderScale < 1 && now - perf.lastAdjust > 15000) { renderScale = Math.min(1, +(renderScale + 0.1).toFixed(2)); resize(); perf.lastAdjust = now; perf.window = []; return; }
-    if (avg > 57 && renderScale >= 1 && !Post.on && settings.post && Post.supported && now - perf.lastAdjust > 15000) { Post.setEnabled(true); perf.lastAdjust = now; perf.window = []; return; }
+    // lightest preset: trade resolution for frame rate, and if even that is not enough, hold a steady 30 fps
+    if (fpsCap === 60 && avg < 45 && renderScale > 0.6) { renderScale = Math.max(0.6, +(renderScale - 0.1).toFixed(2)); resize(); perf.lastAdjust = now; perf.window = []; return; }
+    if (fpsCap === 60 && avg < 40 && renderScale <= 0.6) { fpsCap = 30; perf.lastAdjust = now; perf.window = []; return; }
+    if (fpsCap === 60 && avg > 56 && renderScale < 1 && now - perf.lastAdjust > 12000) { renderScale = Math.min(1, +(renderScale + 0.1).toFixed(2)); resize(); perf.lastAdjust = now; perf.window = []; return; }
   }
   if (avg < 45 && i > 0) { applyQuality(order[i - 1], true); toast('그래픽 품질 자동 조정: ' + QLABEL[order[i - 1]]); perf.lastAdjust = now; perf.window = []; }
-  else if (avg > 58.5 && i < 2 && !IS_TOUCH && now > 25000 && !perf.upTried) { perf.upTried = true; applyQuality(order[i + 1], true); toast('그래픽 품질 자동 조정: ' + QLABEL[order[i + 1]]); perf.lastAdjust = now; perf.window = []; }
+  else if (avg > 58.5 && i < 3 && (!IS_TOUCH || i === 0) && renderScale >= 1 && now > 25000 && !perf.upTried) { perf.upTried = true; applyQuality(order[i + 1], true); toast('그래픽 품질 자동 조정: ' + QLABEL[order[i + 1]]); perf.lastAdjust = now; perf.window = []; }
 }
-const QLABEL = { low: '낮음', medium: '보통', high: '높음' };
+const QLABEL = { min: '최저', low: '낮음', medium: '보통', high: '높음' };
 
 // ---------- HUD ----------
 const hud = { dist: $('#h-dist'), speed: $('#h-speed'), met: $('#h-met'), lat: $('#h-lat'), lon: $('#h-lon'), earth: $('#h-earth') };
@@ -3014,7 +3060,7 @@ function updateMenuState() {
 }
 document.querySelectorAll('[data-q]').forEach((b) => b.addEventListener('click', () => {
   settings.quality = b.dataset.q; saveSettings();
-  applyQuality(b.dataset.q === 'auto' ? (IS_TOUCH ? 'low' : 'medium') : b.dataset.q, true);
+  applyQuality(b.dataset.q === 'auto' ? AUTO_START : b.dataset.q, true);
 }));
 document.querySelectorAll('[data-ts]').forEach((b) => b.addEventListener('click', () => { settings.timeScale = Number(b.dataset.ts); saveSettings(); updateMenuState(); }));
 $('#opt-sens').addEventListener('input', (e) => { settings.sens = Number(e.target.value); saveSettings(); });
@@ -3213,7 +3259,7 @@ const Post = (() => {
       }`,
   });
   function pass(mat, target) { quad.material = mat; renderer.setRenderTarget(target); renderer.render(fsScene, fsCam); }
-  let enabled = supported && settings.post;
+  let enabled = supported && settings.post && PRESETS[qualityLevel].post !== false;
   const api = {
     supported,
     get on() { return enabled; },
@@ -3391,10 +3437,10 @@ function bootWorld() {
   requestAnimationFrame(frame);
 }
 
-let last = performance.now(), simT = 0;
+let last = performance.now(), simT = 0, fpsCap = 60;
 function frame(now) {
   requestAnimationFrame(frame);
-  const minMs = gameState === 'TITLE' ? 33 : (IS_TOUCH ? 16.6 : 0);
+  const minMs = gameState === 'TITLE' ? 33 : (IS_TOUCH || fpsCap < 60 ? 1000 / fpsCap : 0);
   if (minMs && now - last < minMs - 6) return;
   let dt = Math.min(0.05, (now - last) / 1000); last = now;
   simT += dt;
@@ -3421,7 +3467,11 @@ function frame(now) {
   updateHUD(dt);
   updateBodyLabel();
   Post.begin();
+  const gargActive = activeBody && activeBody.isDome && activeBody.group.visible;
+  gargHalfOn = gargActive && (qualityLevel === 'min' || qualityLevel === 'low');
+  if (gargActive && !gargHalfOn) skyCam.layers.enable(1); else skyCam.layers.disable(1);
   renderer.render(skyScene, skyCam);
+  if (gargHalfOn) renderGargantuaHalf();
   renderer.clearDepth();
   renderer.render(scene, camera);
   Post.end(simT);
@@ -3430,7 +3480,7 @@ function frame(now) {
 
 // debug / test hooks
 window.__lunar = {
-  stats: () => ({ fps: +perf.fps.toFixed(1), quality: qualityLevel, scale: renderScale, chunks: chunks.size, jobs: jobs.length, geometries: renderer.info.memory.geometries, textures: renderer.info.memory.textures, calls: renderer.info.render.calls, triangles: renderer.info.render.triangles, origin: { ...origin }, local: player.pos.toArray().map((v) => +v.toFixed(2)), dist: +player.dist.toFixed(1), heap: performance.memory ? Math.round(performance.memory.usedJSHeapSize / 1048576) : null }),
+  stats: () => ({ fps: +perf.fps.toFixed(1), quality: qualityLevel, scale: renderScale, cap: fpsCap, pr: +renderer.getPixelRatio().toFixed(3), post: Post.on, tier: AUTO_START, chunks: chunks.size, jobs: jobs.length, geometries: renderer.info.memory.geometries, textures: renderer.info.memory.textures, calls: renderer.info.render.calls, triangles: renderer.info.render.triangles, origin: { ...origin }, local: player.pos.toArray().map((v) => +v.toFixed(2)), dist: +player.dist.toFixed(1), heap: performance.memory ? Math.round(performance.memory.usedJSHeapSize / 1048576) : null }),
   teleport: (x, z) => { origin.x = Math.round(x / CHUNK) * CHUNK; origin.z = Math.round(z / CHUNK) * CHUNK; player.pos.set(0, T.heightAt(origin.x, origin.z), 0); cam.pivot.set(0, player.pos.y + 1.95, 0); updateOffsetUniform(); for (const c of clips) { c.center = null; } updateChunkSet(origin.x, origin.z, true); rewriteFootprints(); },
   rover: () => ({ driving: rover.driving, v: +rover.v.toFixed(2), pos: rover.pos.toArray().map((v) => +v.toFixed(1)), air: +rover.air.toFixed(2), ground: rover.onGround }),
   _rigs: () => [astro.root, roverModel.root],
